@@ -13,6 +13,15 @@
 // budgeted by counted search nodes, never by the wall clock, so two runs
 // write byte-identical output. Node built-ins only; no network, no clock.
 //
+// After the first pass (phase-1 depth up to 11) two improvement passes run
+// for the longest solutions, worst first, under shared node pools: a
+// depth-12 pass, then a depth-13 pass. Depth 13 reaches G1 states the
+// depth-12 pass cannot, which is where the remaining one-move improvements
+// live (a 16- to 18-move optimal solution typically first enters G1 at
+// depth 13). The depth-13 pass stops a cube as soon as it improves, so the
+// shared pool reaches the next cube instead of being spent chasing a second
+// improvement on the same one.
+//
 // Move numbering: move m = face * 3 + power, face U=0 R=1 F=2 D=3 L=4 B=5,
 // power 0 = quarter turn, 1 = half turn, 2 = counter-quarter turn.
 // A move is applied to a cubie state as: new[to] = old[move[to]] (with the
@@ -279,6 +288,10 @@ const PHASE_A_CAP = 3000000; // nodes for the phase-1-depth <= 11 pass
 const CUBE_NODE_CAP = 12000000; // nodes for one cube, all passes
 const PHASE_C_POOL = 42000000; // nodes shared by the depth-12 improvement pass
 const D1C_CAP = 10000000; // nodes for one cube's depth-12 pass
+const PHASE_C2_POOL = 120000000; // nodes shared by the depth-13 improvement pass
+// (120M covers the worst-first slices that can still improve — the last
+// cube's leftover share buys nothing once the improvers are done)
+const D1C2_CAP = 45000000; // nodes for one cube's depth-13 pass
 
 let NODES = 0; // nodes spent on the current cube (passes A+B) or pass (phase C)
 let CAP = 0; // absolute node limit of the current pass
@@ -291,6 +304,10 @@ let BESTSOL = null;
 let MEMO_OK = null; // G1 key -> { p2, moves } shortest phase-2 completion found
 let MEMO_FAIL = null; // G1 key -> greatest phase-2 depth tried and failed
 let PHASE_C_USED = 0; // nodes spent by the depth-12 improvement pass
+let PHASE_C2_USED = 0; // nodes spent by the depth-13 improvement pass
+let C2_STOP_ARMED = false; // the depth-13 pass stops a cube once it improves
+let C2_STOP_BASE = 23; // the best total the depth-13 pass must beat to stop
+let STOP_NOW = false; // set when the depth-13 pass has its improvement
 
 function stateAfter(depth) {
   let c = { cp: START_CUBE.cp.slice(), co: START_CUBE.co.slice(), ep: START_CUBE.ep.slice(), eo: START_CUBE.eo.slice() };
@@ -345,6 +362,7 @@ function tryPhase2(d, prev) {
     if (d + ok.p2 < BEST) {
       BEST = d + ok.p2;
       BESTSOL = STACK.slice(0, d).concat(ok.moves);
+      if (C2_STOP_ARMED && BEST < C2_STOP_BASE) STOP_NOW = true;
     }
     return;
   }
@@ -356,6 +374,7 @@ function tryPhase2(d, prev) {
     if (dfs2(pc[0], pc[1], pc[2], d, d + p2, prev)) {
       BEST = SOLUTION.length;
       BESTSOL = SOLUTION.slice();
+      if (C2_STOP_ARMED && BEST < C2_STOP_BASE) STOP_NOW = true;
       MEMO_OK.set(key, { p2: SOLUTION.length - d, moves: SOLUTION.slice(d) });
       return;
     }
@@ -371,7 +390,7 @@ function dfs1b(tw, fl, sl, d, d1, prev) {
   if (++NODES > CAP) { ABORT = true; return; }
   if (tw === 0 && fl === 0 && sl === 0) {
     tryPhase2(d, prev);
-    if (ABORT) return;
+    if (ABORT || STOP_NOW) return;
     if (d >= d1) return;
   } else if (d >= d1) {
     return;
@@ -396,7 +415,7 @@ function dfs1b(tw, fl, sl, d, d1, prev) {
   for (let i = 0; i < n; i++) {
     STACK[d] = om[i];
     dfs1b(ot[i], of[i], os[i], d + 1, d1, (om[i] / 3) | 0);
-    if (ABORT) return;
+    if (ABORT || STOP_NOW) return;
   }
 }
 
@@ -409,7 +428,7 @@ function runD1Range(tw0, fl0, sl0, d1From, d1To, nodeCap) {
     if (d1 >= BEST) return d1To + 1;
     if (NODES >= nodeCap) return d1;
     dfs1b(tw0, fl0, sl0, 0, d1, -1);
-    if (ABORT) return d1;
+    if (ABORT || STOP_NOW) return d1;
   }
   return d1To + 1;
 }
@@ -446,6 +465,23 @@ function improveCube(ctx) {
   ctx.best = BEST; ctx.bestSol = BESTSOL;
 }
 
+// Depth-13 improvement pass: depth-13 enumeration for one already-solved
+// cube, under its own shared pool cap. Stops the cube as soon as it improves,
+// so the pool reaches the next cube instead of chasing a second improvement
+// on this one. Only ever shortens ctx.bestSol, never lengthens it.
+function improveCube13(ctx) {
+  if (PHASE_C2_USED >= PHASE_C2_POOL) return;
+  START_CUBE = ctx.cube; BEST = ctx.best; BESTSOL = ctx.bestSol;
+  MEMO_OK = ctx.memoOk; MEMO_FAIL = ctx.memoFail;
+  NODES = 0;
+  C2_STOP_ARMED = true; C2_STOP_BASE = ctx.best; STOP_NOW = false;
+  const cap = Math.min(D1C2_CAP, PHASE_C2_POOL - PHASE_C2_USED);
+  runD1Range(ctx.tw0, ctx.fl0, ctx.sl0, 13, 13, cap);
+  C2_STOP_ARMED = false; STOP_NOW = false;
+  PHASE_C2_USED += NODES;
+  ctx.best = BEST; ctx.bestSol = BESTSOL;
+}
+
 function moveName(m) {
   return FACES[(m / 3) | 0] + ['', '2', "'"][m % 3];
 }
@@ -473,6 +509,16 @@ const improvable = results
   .sort((a, b) => b.ctx.best - a.ctx.best);
 for (const r of improvable) {
   improveCube(r.ctx);
+  if (r.ctx.bestSol) r.moves = r.ctx.bestSol;
+}
+// Depth-13 improvement pass: the same cubes, worst first, under its own
+// shared pool cap. Depth 13 reaches G1 states the depth-12 pass cannot,
+// which is where the remaining one-move improvements live.
+const improvable13 = results
+  .filter((r) => r.ctx && r.ctx.bestSol && r.ctx.best >= 19)
+  .sort((a, b) => b.ctx.best - a.ctx.best);
+for (const r of improvable13) {
+  improveCube13(r.ctx);
   if (r.ctx.bestSol) r.moves = r.ctx.bestSol;
 }
 for (const r of results) {
